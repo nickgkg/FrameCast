@@ -112,6 +112,9 @@ run_stream() {
             -page_duration 10000 -flush_packets 1 -f ogg - > "$audiofifo" &
         sender_args+=(-B "$(to_bps "$AUDIO_BITRATE")" -A "$audiofifo")
     fi
+    # hwenc takes NV12, which framecap converts on the GPU; x264 (through ffmpeg) takes RGBA.
+    local capfmt=nv12
+    [ "$ENCODER" = x264 ] && capfmt=rgba
     encode() {
         if [ "$ENCODER" = x264 ]; then
             # One IDR per second so the picture recovers fast after a lost frame. aud=1 and
@@ -124,10 +127,10 @@ run_stream() {
                 -x264-params aud=1:repeat-headers=1 -an -f h264 -
         else
             # Key frames every 2 s, and at once when the TV asks for one.
-            exec "$BIN/hwenc" -W "$WIDTH" -H "$HEIGHT" -f "$FPS" -b "$bps" -g "$((FPS * 2))" -k "$keyfifo"
+            exec "$BIN/hwenc" -p nv12 -W "$WIDTH" -H "$HEIGHT" -f "$FPS" -b "$bps" -g "$((FPS * 2))" -k "$keyfifo"
         fi
     }
-    "$BIN/framecap" --width "$WIDTH" --height "$HEIGHT" --fps "$FPS" --control "$STAB_FILE" --zoom "$STAB_ZOOM" | \
+    "$BIN/framecap" --width "$WIDTH" --height "$HEIGHT" --fps "$FPS" --control "$STAB_FILE" --zoom "$STAB_ZOOM" --format "$capfmt" | \
         encode | \
         "$BIN/framecast_sender" "${sender_args[@]}" "$addr" &
     local pipe=$!

@@ -11,7 +11,11 @@
 // (stabilize.comp) instead of the plain blit. The file is checked twice a second, so the mode changes during a running
 // cast. Near straight up/down the roll is undefined and the correction fades out.
 //
-// Usage: framecap [--width 1280] [--height 720] [--fps 30] [--control FILE] [--zoom 1.0] | ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -framerate 30 -i - ...
+// --format nv12: write NV12 (BT.601, limited range) instead of RGBA, converted on the GPU by nv12.comp. The hardware
+// encoder takes NV12, so the CPU then only passes the frames along. In this mode every frame goes through the compute
+// shader (unrotated when stabilization is off) because the converter reads its storage image.
+//
+// Usage: framecap [--width 1280] [--height 720] [--fps 30] [--control FILE] [--zoom 1.0] [--format rgba|nv12] | ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -framerate 30 -i - ...
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -36,6 +40,9 @@ static volatile sig_atomic_t g_stop = 0;
 
 static const uint32_t kStabilizeSpv[] =
 #include "stabilize_spv.h"
+;
+static const uint32_t kNv12Spv[] =
+#include "nv12_spv.h"
 ;
 
 struct StabParams {
@@ -142,6 +149,7 @@ int main(int argc, char **argv) {
     float zoom = 1.0f;
     const char *key = "system.HeadsetView";
     const char *control = nullptr;
+    bool nv12 = false;
     float testRoll = NAN; // --test-roll DEG: fixed roll instead of the HMD pose (for testing).
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--width")) W = atoi(argv[i + 1]);
@@ -150,9 +158,11 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--overlay")) key = argv[i + 1];
         else if (!strcmp(argv[i], "--control")) control = argv[i + 1];
         else if (!strcmp(argv[i], "--test-roll")) testRoll = (float)atof(argv[i + 1]) * (float)M_PI / 180.0f;
+        else if (!strcmp(argv[i], "--format")) nv12 = !strcmp(argv[i + 1], "nv12");
         else if (!strcmp(argv[i], "--zoom")) zoom = std::max(0.5f, (float)atof(argv[i + 1]));
         else { LOG("unknown option %s\n", argv[i]); return 2; }
     }
+    if (nv12 && (W % 4 || H % 2)) { LOG("--format nv12 needs a width that is a multiple of 4 and an even height\n"); return 2; }
     signal(SIGINT, [](int) { g_stop = 1; });
     signal(SIGTERM, [](int) { g_stop = 1; });
     signal(SIGPIPE, [](int) { g_stop = 1; });
@@ -178,8 +188,9 @@ int main(int argc, char **argv) {
     mai.allocationSize = mr.size; mai.memoryTypeIndex = v.memType(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     VkDeviceMemory outMem; VK(vkAllocateMemory(v.dev, &mai, nullptr, &outMem)); vkBindImageMemory(v.dev, outImg, outMem, 0);
 
-    const VkDeviceSize frameBytes = (VkDeviceSize)W * H * 4;
-    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bci.size = frameBytes; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const VkDeviceSize frameBytes = nv12 ? (VkDeviceSize)W * H * 3 / 2 : (VkDeviceSize)W * H * 4;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO}; bci.size = frameBytes;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VkBuffer buf; VK(vkCreateBuffer(v.dev, &bci, nullptr, &buf));
     vkGetBufferMemoryRequirements(v.dev, buf, &mr);
     mai.allocationSize = mr.size;
@@ -231,13 +242,40 @@ int main(int argc, char **argv) {
     cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, sm, "main", nullptr};
     cpci.layout = pl;
     VkPipeline pipe; VK(vkCreateComputePipelines(v.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe));
-    VkDescriptorPoolSize dps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolSize dps[3] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 1; dpci.poolSizeCount = 2; dpci.pPoolSizes = dps;
+    dpci.maxSets = 2; dpci.poolSizeCount = 3; dpci.pPoolSizes = dps;
     VkDescriptorPool dpool; VK(vkCreateDescriptorPool(v.dev, &dpci, nullptr, &dpool));
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = dpool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
     VkDescriptorSet ds; VK(vkAllocateDescriptorSets(v.dev, &dsai, &ds));
+
+    // NV12 converter: reads stabImg, writes the readback buffer. Its bindings never change, so the set is written once.
+    VkDescriptorSetLayoutBinding nbinds[2] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    dlci.bindingCount = 2; dlci.pBindings = nbinds;
+    VkDescriptorSetLayout ndsl; VK(vkCreateDescriptorSetLayout(v.dev, &dlci, nullptr, &ndsl));
+    VkPushConstantRange npcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(int32_t)};
+    plci.pSetLayouts = &ndsl; plci.pPushConstantRanges = &npcr;
+    VkPipelineLayout npl; VK(vkCreatePipelineLayout(v.dev, &plci, nullptr, &npl));
+    smci.codeSize = sizeof kNv12Spv; smci.pCode = kNv12Spv;
+    VkShaderModule nsm; VK(vkCreateShaderModule(v.dev, &smci, nullptr, &nsm));
+    cpci.stage.module = nsm; cpci.layout = npl;
+    VkPipeline npipe; VK(vkCreateComputePipelines(v.dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &npipe));
+    dsai.pSetLayouts = &ndsl;
+    VkDescriptorSet nds; VK(vkAllocateDescriptorSets(v.dev, &dsai, &nds));
+    {
+        VkDescriptorImageInfo imgInfo{VK_NULL_HANDLE, stabView, VK_IMAGE_LAYOUT_GENERAL};
+        VkDescriptorBufferInfo bufInfo{buf, 0, frameBytes};
+        VkWriteDescriptorSet wr[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        wr[0].dstSet = nds; wr[0].dstBinding = 0; wr[0].descriptorCount = 1;
+        wr[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; wr[0].pImageInfo = &imgInfo;
+        wr[1].dstSet = nds; wr[1].dstBinding = 1; wr[1].descriptorCount = 1;
+        wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[1].pBufferInfo = &bufInfo;
+        vkUpdateDescriptorSets(v.dev, 2, wr, 0, nullptr);
+    }
     std::map<VkImage, VkImageView> srcViews; // The compositor cycles through a few images.
 
     bool stabOn = readControl(control);
@@ -250,9 +288,15 @@ int main(int argc, char **argv) {
     vr::VROverlayView_t view{};
 
     std::vector<unsigned char> black(frameBytes, 0);
-    for (size_t i = 3; i < black.size(); i += 4) black[i] = 255;
+    if (nv12) {
+        std::fill(black.begin(), black.begin() + (size_t)W * H, 16);   // Y: black in limited range.
+        std::fill(black.begin() + (size_t)W * H, black.end(), 128);    // UV: no color.
+    } else {
+        for (size_t i = 3; i < black.size(); i += 4) black[i] = 255;
+    }
 
-    LOG("capturing %s at %ux%u %u fps, stabilization %s (zoom %.2f)\n", key, W, H, fps, stabOn ? "on" : "off", zoom);
+    LOG("capturing %s at %ux%u %u fps %s, stabilization %s (zoom %.2f)\n", key, W, H, fps, nv12 ? "NV12" : "RGBA",
+        stabOn ? "on" : "off", zoom);
     const auto period = std::chrono::nanoseconds(1000000000ull / fps);
     auto next = std::chrono::steady_clock::now();
     uint64_t frames = 0, empty = 0;
@@ -292,6 +336,7 @@ int main(int argc, char **argv) {
             // Smoothstep the ease so switching looks deliberate; full zoom only when fully on.
             float ease = stabWeight * stabWeight * (3 - 2 * stabWeight);
             float curZoom = 1.0f + (zoom - 1.0f) * ease;
+            if (!stabilize) { angle = 0; curZoom = 1.0f; } // NV12 mode runs the shader unrotated, like the blit.
 
             VK(vkResetCommandBuffer(cb, 0));
             VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -299,7 +344,7 @@ int main(int argc, char **argv) {
             vkBeginCommandBuffer(cb, &cbi);
             VkImage readImg;
 
-            if (stabilize) {
+            if (stabilize || nv12) {
                 auto it = srcViews.find(img);
                 if (it == srcViews.end()) {
                     if (srcViews.size() > 8) { // Old images were freed; their handles may come back.
@@ -338,10 +383,25 @@ int main(int argc, char **argv) {
                 vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
                 vkCmdDispatch(cb, (W + 15) / 16, (H + 15) / 16, 1);
 
-                bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL; bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-                bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
-                readImg = stabImg;
+                if (nv12) {
+                    bar.oldLayout = bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                    int32_t npc[2] = {(int32_t)W, (int32_t)H};
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npipe);
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, npl, 0, 1, &nds, 0, nullptr);
+                    vkCmdPushConstants(cb, npl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof npc, npc);
+                    vkCmdDispatch(cb, (W / 4 + 7) / 8, (H / 2 + 7) / 8, 1);
+                    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                    readImg = VK_NULL_HANDLE; // The shader already wrote the buffer.
+                } else {
+                    bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL; bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &bar);
+                    readImg = stabImg;
+                }
             } else {
                 VkImageMemoryBarrier bars[2] = {{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
                 bars[0].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; bars[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -370,8 +430,10 @@ int main(int argc, char **argv) {
                                      0, 0, nullptr, 0, nullptr, 2, bars);
                 readImg = outImg;
             }
-            VkBufferImageCopy reg{}; reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; reg.imageExtent = {W, H, 1};
-            vkCmdCopyImageToBuffer(cb, readImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &reg);
+            if (readImg != VK_NULL_HANDLE) {
+                VkBufferImageCopy reg{}; reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; reg.imageExtent = {W, H, 1};
+                vkCmdCopyImageToBuffer(cb, readImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &reg);
+            }
             vkEndCommandBuffer(cb);
 
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cb;

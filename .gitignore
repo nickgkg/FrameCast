@@ -1,5 +1,6 @@
 # Built or downloaded by install.sh / sender/build-sender.sh
 bin/
 src/stabilize_spv.h
+src/nv12_spv.h
 # Local settings on the Frame
 framecast.conf
