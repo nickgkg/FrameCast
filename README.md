@@ -30,6 +30,9 @@ cd FrameCast
 its release) into `bin/`, pushes everything to `~/FrameCast/` on the Frame over adb, builds the other
 programs there, and starts the dashboard panel service. Run it again after any change.
 
+To remove FrameCast from the Frame, run `./uninstall.sh`. It stops a running cast, removes the dashboard panel
+service and deletes `~/FrameCast/`, but keeps `framecast.conf`. Use `./uninstall.sh --purge` to delete that too.
+
 ## Use
 
 In the headset: open the SteamVR dashboard → **Cast to TV** panel.
