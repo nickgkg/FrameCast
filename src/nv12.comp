@@ -1,0 +1,42 @@
+#version 450
+// Convert the output image (sRGB-encoded RGBA bytes) to NV12 (BT.601, limited range) for the hardware encoder, so the
+// CPU does not have to. The result goes straight into the host-visible readback buffer: the Y plane (width x height
+// bytes), then the interleaved UV plane (width x height/2 bytes). Width must be a multiple of 4, height of 2.
+// Compiled on the Frame by install.sh with: glslc -O -mfmt=c src/nv12.comp -o src/nv12_spv.h
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D src;
+layout(binding = 1, std430) writeonly buffer Out { uint data[]; };
+
+layout(push_constant) uniform Params {
+    int width;
+    int height;
+} p;
+
+uint pack4(vec4 v) {
+    uvec4 b = uvec4(clamp(round(v), 0.0, 255.0));
+    return b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
+}
+
+float lumaOf(vec3 c) { return 16.0 + dot(c, vec3(65.481, 128.553, 24.966)); }
+float uOf(vec3 c) { return 128.0 + dot(c, vec3(-37.797, -74.203, 112.0)); }
+float vOf(vec3 c) { return 128.0 + dot(c, vec3(112.0, -93.786, -18.214)); }
+
+// Each invocation converts one 4x2 pixel block: one 32-bit word in each of the two Y rows, one word of UV.
+void main() {
+    int x = int(gl_GlobalInvocationID.x) * 4;
+    int y = int(gl_GlobalInvocationID.y) * 2;
+    if (x >= p.width || y >= p.height) return;
+
+    vec3 c[8];
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 4; i++) c[j * 4 + i] = imageLoad(src, ivec2(x + i, y + j)).rgb;
+
+    data[(y * p.width + x) / 4] = pack4(vec4(lumaOf(c[0]), lumaOf(c[1]), lumaOf(c[2]), lumaOf(c[3])));
+    data[((y + 1) * p.width + x) / 4] = pack4(vec4(lumaOf(c[4]), lumaOf(c[5]), lumaOf(c[6]), lumaOf(c[7])));
+
+    vec3 a = 0.25 * (c[0] + c[1] + c[4] + c[5]);
+    vec3 b = 0.25 * (c[2] + c[3] + c[6] + c[7]);
+    int uvBase = p.width * p.height / 4;
+    data[uvBase + ((y / 2) * p.width + x) / 4] = pack4(vec4(uOf(a), vOf(a), uOf(b), vOf(b)));
+}

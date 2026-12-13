@@ -58,7 +58,7 @@ Default (`MODE=stream`), Cast Streaming to the TV's built-in screen-mirroring re
 the one Chrome tab casting uses):
 
 ```
-framecap ──raw RGBA──▶ hwenc (iris H.264) ──stdin──▶ framecast_sender ──RTP/UDP (AES)──▶ Chromecast :10008
+framecap ──raw NV12──▶ hwenc (iris H.264) ──stdin──▶ framecast_sender ──RTP/UDP (AES)──▶ Chromecast :10008
    ▲                       ▲                            ▲  │ CASTV2/TLS :8009: LAUNCH, OFFER/ANSWER, PING, STOP
 SteamVR Headset View       └── key frame requests (FIFO) ┘  │
 PulseAudio monitor ──▶ ffmpeg (Opus 10 ms, Ogg) ──FIFO──────┘
@@ -73,8 +73,9 @@ framecap ──raw RGBA──▶ ffmpeg (x264) ──HLS──▶ castserver.py 
 | File | Role |
 |---|---|
 | `src/framecap.cpp` | Reads the SteamVR "Headset View" via `IVROverlayView::AcquireOverlayView` on overlay `system.HeadsetView` (works while hidden), GPU-blits to 1280×720, writes frames to stdout at a fixed rate. With stabilization on it uses the compute shader instead of the blit. `--test-roll DEG` forces a roll for testing (e.g. with `--overlay framecast.panel` as a known image). |
+| `src/nv12.comp` | Compute shader: converts the output picture to NV12 (BT.601, limited range) for `hwenc`, so the CPU only passes frames along (`framecap --format nv12`). Compiled on the Frame by `install.sh` into `src/nv12_spv.h`. |
 | `src/stabilize.comp` | Compute shader: rotate (+ optional zoom) around the center with 2×2 samples per pixel, re-encode sRGB. Compiled on the Frame by `install.sh` (`glslc` is on the Frame, not the PC) into `src/stabilize_spv.h`. |
-| `src/hwenc.c` | Hardware H.264 encoder (qcom-iris, `/dev/video-enc0`) through the V4L2 stateful encoder API. RGBA in (the encoder converts), Annex-B with AUDs out, ~4 ms per frame. `-k FIFO`: forces an IDR for each byte that framecast_sender writes there. `ENCODER=x264` uses software x264 instead. |
+| `src/hwenc.c` | Hardware H.264 encoder (qcom-iris, `/dev/video-enc0`) through the V4L2 stateful encoder API. NV12 in from `framecap` (`-p nv12`). With RGBA in it lets the driver convert, or converts on the CPU if the driver cannot, Annex-B with AUDs out, ~4 ms per frame. `-k FIFO`: forces an IDR for each byte that framecast_sender writes there. `ENCODER=x264` uses software x264 instead. |
 | `sender/` | `framecast_sender`: Open Screen (libcast) sender. Connects, launches the mirroring app, negotiates H.264 (+ Opus with `-A`), splits the H.264 stream on AUD NALs and sends each frame with `cast::Sender` (retransmits on NACK). Writes its state to `$XDG_RUNTIME_DIR/framecast.sender`. Cross-compiled on the PC by `sender/build-sender.sh` into `bin/framecast_sender`. `--vp8` reads IVF instead (test option). |
 | `framecast.sh` | Runs the pipeline as the transient systemd user unit `framecast`, writes `$XDG_RUNTIME_DIR/framecast.state`. HLS mode also starts the Chromecast and runs a watchdog. |
 | `src/castserver.py` | HLS mode: HTTP server for the HLS files (CORS headers, no-cache playlists). |
@@ -112,7 +113,7 @@ Notes from development, so that dead ends are not retried.
   and keeps the device busy (needs `kill -9`); GStreamer `v4l2h264enc` fails to negotiate; `v4l2-ctl --stream-*`
   writes nothing. The driver itself works (`hwenc.c`): set the OUTPUT (raw) format first (the coded size follows
   from it; the height is padded to 736, so copy rows with the driver's stride and set a crop selection), then the
-  CAPTURE format. It accepts RGBA (`AB24`) directly. An encode loop must not block on stdin while frames are in
+  CAPTURE format. It accepts RGBA (`AB24`) directly on kernel 6.18. The kernel 7.2 driver offers only NV12 (and `Q08C`), and an RGBA `S_FMT` silently falls back to NV12 384×256, so the stream pipeline now sends NV12, converted on the GPU by `nv12.comp`. Capture plus encode then uses ~6 % of one CPU core, against ~18 % with the CPU conversion. An encode loop must not block on stdin while frames are in
   the encoder, or each frame waits for the next input (67 ms instead of 4 ms). Buffer timestamps must be real frame
   times (n × 1/fps): the driver's rate control takes the frame rate from them, and 1 µs steps gave a
   very blocky picture (~0.3 Mbit/s live at a 4 Mbit/s setting; with real times the output matches the setting). Steam's own V4L2 code

@@ -25,7 +25,7 @@ if [ ! -x bin/framecast_sender ]; then
 fi
 
 adb shell mkdir -p "$DEST/bin" "$DEST/src" /home/steamos/.config/systemd/user
-adb push src/framecap.cpp src/stabilize.comp src/framecast-ui.cpp src/openvr.h src/castserver.py src/hwenc.c "$DEST/src/" >/dev/null
+adb push src/framecap.cpp src/stabilize.comp src/nv12.comp src/framecast-ui.cpp src/openvr.h src/castserver.py src/hwenc.c "$DEST/src/" >/dev/null
 # Push to new names and rename: overwriting a running binary in place crashes it (SIGBUS).
 adb push bin/go-chromecast "$DEST/bin/go-chromecast.new" >/dev/null
 adb push bin/framecast_sender "$DEST/bin/framecast_sender.new" >/dev/null
@@ -34,6 +34,7 @@ adb push framecast.sh framecast.conf.example "$DEST/" >/dev/null
 adb push framecast-ui.service /home/steamos/.config/systemd/user/ >/dev/null
 adb shell "cd $DEST && chmod +x framecast.sh bin/go-chromecast bin/framecast_sender && \
     glslc -O -mfmt=c src/stabilize.comp -o src/stabilize_spv.h && \
+    glslc -O -mfmt=c src/nv12.comp -o src/nv12_spv.h && \
     gcc -O2 -Wall src/hwenc.c -o bin/hwenc.new && mv -f bin/hwenc.new bin/hwenc && \
     g++ -O2 -std=c++17 -Isrc src/framecap.cpp -o bin/framecap.new \
         -L$VRLIB -Wl,-rpath,$VRLIB -lopenvr_api -lvulkan && mv -f bin/framecap.new bin/framecap && \

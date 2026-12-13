@@ -8,6 +8,9 @@
 //   hwenc [-d dev] [-W w] [-H h] [-f fps] [-b bps] [-g gop] [-p rgba|nv12]
 //         [-k fifo] [-v]
 //
+// -p rgba (default): the input is RGBA. If the driver does not take RGBA
+// (newer qcom-iris drivers accept only NV12), hwenc converts it to NV12.
+//
 // -k: each byte written to the FIFO (by framecast_sender -K) makes the next
 // frame an IDR.
 //
@@ -78,6 +81,31 @@ static int write_full(int out, const uint8_t* p, size_t n) {
   return 1;
 }
 
+// RGBA -> NV12 (BT.601, limited range) into a buffer with the driver's stride.
+// w and h must be even.
+static void rgba_to_nv12(const uint8_t* src, int w, int h, uint8_t* y_plane,
+                         uint8_t* uv_plane, size_t stride) {
+  for (int y = 0; y < h; y += 2) {
+    const uint8_t* r0 = src + (size_t)y * w * 4;
+    const uint8_t* r1 = r0 + (size_t)w * 4;
+    uint8_t* y0 = y_plane + (size_t)y * stride;
+    uint8_t* y1 = y0 + stride;
+    uint8_t* uv = uv_plane + (size_t)(y / 2) * stride;
+    for (int x = 0; x < w; x += 2) {
+      const uint8_t* p[4] = {r0 + x * 4, r0 + x * 4 + 4, r1 + x * 4, r1 + x * 4 + 4};
+      uint8_t* yo[4] = {y0 + x, y0 + x + 1, y1 + x, y1 + x + 1};
+      int rs = 0, gs = 0, bs = 0;
+      for (int i = 0; i < 4; ++i) {
+        const int r = p[i][0], g = p[i][1], b = p[i][2];
+        *yo[i] = (uint8_t)(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+        rs += r; gs += g; bs += b;
+      }
+      uv[x] = (uint8_t)(((-38 * rs - 74 * gs + 112 * bs + 512) >> 10) + 128);
+      uv[x + 1] = (uint8_t)(((112 * rs - 94 * gs - 18 * bs + 512) >> 10) + 128);
+    }
+  }
+}
+
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -123,6 +151,24 @@ int main(int argc, char** argv) {
   of.fmt.pix_mp.pixelformat = rgba ? V4L2_PIX_FMT_RGBA32 : V4L2_PIX_FMT_NV12;
   of.fmt.pix_mp.num_planes = 1;
   if (xioctl(VIDIOC_S_FMT, &of) < 0) DIE("S_FMT output: %s\n", strerror(errno));
+  // drv_rgba: the driver takes RGBA. If it replaced RGBA with another format
+  // (it then also resets the size), ask for NV12 and convert on the CPU.
+  int drv_rgba = rgba;
+  if (rgba && of.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_RGBA32) {
+    if (w % 2 || h % 2) DIE("the encoder needs NV12, which needs an even width and height\n");
+    LOG("the encoder does not take RGBA, converting to NV12\n");
+    drv_rgba = 0;
+    of = (struct v4l2_format){.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE};
+    of.fmt.pix_mp.width = w;
+    of.fmt.pix_mp.height = h;
+    of.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+    of.fmt.pix_mp.num_planes = 1;
+    if (xioctl(VIDIOC_S_FMT, &of) < 0) DIE("S_FMT output: %s\n", strerror(errno));
+  }
+  if (of.fmt.pix_mp.pixelformat != (drv_rgba ? V4L2_PIX_FMT_RGBA32 : V4L2_PIX_FMT_NV12) ||
+      of.fmt.pix_mp.width < (uint32_t)w || of.fmt.pix_mp.height < (uint32_t)h)
+    DIE("the encoder refused %dx%d input (it offers %ux%u %.4s)\n", w, h, of.fmt.pix_mp.width,
+        of.fmt.pix_mp.height, (char*)&of.fmt.pix_mp.pixelformat);
 
   struct v4l2_format cf = {.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE};
   cf.fmt.pix_mp.width = w;
@@ -135,8 +181,11 @@ int main(int argc, char** argv) {
   struct v4l2_selection sel = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
                                .target = V4L2_SEL_TGT_CROP,
                                .r = {0, 0, (uint32_t)w, (uint32_t)h}};
-  if (xioctl(VIDIOC_S_SELECTION, &sel) < 0)
-    LOG("warning: S_SELECTION crop: %s\n", strerror(errno));
+  if (xioctl(VIDIOC_S_SELECTION, &sel) < 0) {
+    sel.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    if (xioctl(VIDIOC_S_SELECTION, &sel) < 0)
+      LOG("warning: S_SELECTION crop: %s\n", strerror(errno));
+  }
 
   struct v4l2_streamparm parm = {.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE};
   parm.parm.output.timeperframe.numerator = 1;
@@ -145,6 +194,9 @@ int main(int argc, char** argv) {
 
   xioctl(VIDIOC_G_FMT, &of);
   xioctl(VIDIOC_G_FMT, &cf);
+  if (of.fmt.pix_mp.width < (uint32_t)w || of.fmt.pix_mp.height < (uint32_t)h)
+    DIE("the encoder input is %ux%u, smaller than %dx%d\n", of.fmt.pix_mp.width,
+        of.fmt.pix_mp.height, w, h);
   const uint32_t stride = of.fmt.pix_mp.plane_fmt[0].bytesperline;
   const uint32_t padded_h = of.fmt.pix_mp.height;
   LOG("input %ux%u %.4s stride %u size %u; coded %ux%u bufsize %u\n",
@@ -192,6 +244,10 @@ int main(int argc, char** argv) {
       }
     }
   }
+  const size_t need = drv_rgba ? (size_t)stride * (h - 1) + (size_t)w * 4
+                               : (size_t)stride * padded_h + (size_t)stride * (h / 2 - 1) + w;
+  for (int i = 0; i < nout; ++i)
+    if (obufs[i].len < need) DIE("input buffer %zu bytes, need %zu\n", obufs[i].len, need);
   int type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
   if (xioctl(VIDIOC_STREAMON, &type) < 0) DIE("STREAMON capture: %s\n", strerror(errno));
   type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
@@ -222,7 +278,10 @@ int main(int argc, char** argv) {
       } else {
         uint8_t* dst = obufs[free_idx].p;
         size_t used;
-        if (rgba) {
+        if (rgba && !drv_rgba) {
+          rgba_to_nv12(frame, w, h, dst, dst + (size_t)stride * padded_h, stride);
+          used = (size_t)stride * padded_h * 3 / 2;
+        } else if (rgba) {
           for (int y = 0; y < h; ++y) memcpy(dst + (size_t)y * stride, frame + y * row, row);
           used = (size_t)stride * padded_h;
         } else {
