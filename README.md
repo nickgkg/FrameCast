@@ -13,8 +13,8 @@ built-in screen-mirroring receiver. A SteamVR dashboard panel picks the TV and s
 
 ## Requirements
 
-- A Steam Frame with developer mode / adb access, on the same Wi-Fi as the Chromecast.
-- A Linux PC with `adb`, `curl` and `git`.
+- A Steam Frame on the same Wi-Fi as the Chromecast. Developer mode / adb access only to install from a PC.
+- A Linux PC with `adb`, `curl` and `git`, or no PC: `install.sh` also runs on the Frame itself.
 - On the Frame (all present on SteamOS for the Frame): `gcc`/`g++`, `glslc`, `ffmpeg` (with libopus and
   PulseAudio input), cairo, Vulkan, SteamVR (`/opt/steamvr`).
 
@@ -26,9 +26,21 @@ cd FrameCast
 ./install.sh
 ```
 
+Or install from the Frame itself, without adb or a PC: open the Desktop app in the headset (or switch to Desktop
+mode), start Konsole, and run the commands below. They clone to `~/src/FrameCast`, because `~/FrameCast` is the
+install folder.
+
+```sh
+git clone https://github.com/nickgkg/FrameCast.git ~/src/FrameCast
+~/src/FrameCast/install.sh
+```
+
 `install.sh` downloads `framecast_sender` (from this repository's latest release) and go-chromecast (from
-its release) into `bin/`, pushes everything to `~/FrameCast/` on the Frame over adb, builds the other
+its release) into `bin/`, copies everything to `~/FrameCast/` on the Frame (over adb when run on a PC), builds the other
 programs there, and starts the dashboard panel service. Run it again after any change.
+
+To remove FrameCast from the Frame, run `./uninstall.sh`. It stops a running cast, removes the dashboard panel
+service and deletes `~/FrameCast/`, but keeps `framecast.conf`. Use `./uninstall.sh --purge` to delete that too.
 
 ## Use
 
