@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cairo/cairo.h>
@@ -592,12 +593,30 @@ int main() {
         return 1;
     }
 
+    // The dashboard shows a "?" for a thumbnail set with SetOverlayTexture: it needs an image file, and it reads the
+    // thumbnail as soon as the overlay exists, so the files are written first and set right after the overlay is made. SteamVR caches
+    // each path forever (see README), so each icon has its own file, and a new drawing needs a new file name.
+    std::string thumbFile[2];
+    {
+        std::string dir = g_lastDeviceFile.substr(0, g_lastDeviceFile.rfind('/')) + "/icons";
+        mkdir(dir.c_str(), 0755);
+        cairo_surface_t *thumbSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, THUMB, THUMB);
+        for (int on = 0; on < 2; on++) {
+            thumbFile[on] = dir + (on ? "/cast-on-v1.png" : "/cast-v1.png");
+            drawThumb(on, thumbSurf);
+            if (cairo_surface_write_to_png(thumbSurf, thumbFile[on].c_str()) != CAIRO_STATUS_SUCCESS)
+                LOG("cannot write %s\n", thumbFile[on].c_str());
+        }
+        cairo_surface_destroy(thumbSurf);
+    }
     vr::VROverlayHandle_t ov, thumb;
     vr::EVROverlayError oerr = vr::VROverlay()->CreateDashboardOverlay("framecast.panel", "Cast to TV", &ov, &thumb);
     if (oerr != vr::VROverlayError_None) {
         LOG("CreateDashboardOverlay failed: %s\n", vr::VROverlay()->GetOverlayErrorNameFromEnum(oerr));
         return 1;
     }
+    if (vr::VROverlay()->SetOverlayFromFile(thumb, thumbFile[0].c_str()) != vr::VROverlayError_None)
+        LOG("cannot set the dashboard icon %s\n", thumbFile[0].c_str());
     vr::VROverlay()->SetOverlayWidthInMeters(ov, 2.0f);
     vr::VROverlay()->SetOverlayInputMethod(ov, vr::VROverlayInputMethod_Mouse);
     vr::HmdVector2_t mouseScale{(float)W, (float)H};
@@ -613,11 +632,10 @@ int main() {
 
     Gpu gpu;
     gpu.init();
-    OverlayTexture panelTex, thumbTex;
+    OverlayTexture panelTex;
     panelTex.init(&gpu, W, H);
-    thumbTex.init(&gpu, THUMB, THUMB);
     cairo_surface_t *panelSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
-    cairo_surface_t *thumbSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, THUMB, THUMB);
+
 
     std::vector<Button> buttons;
     bool dirty = true, thumbCasting = false, thumbDrawn = false, visible = false;
@@ -720,8 +738,9 @@ int main() {
             panelTex.upload(panelSurf, ov);
             bool casting = v.cast.state == "casting";
             if (!thumbDrawn || casting != thumbCasting) {
-                drawThumb(casting, thumbSurf);
-                thumbTex.upload(thumbSurf, thumb);
+                vr::EVROverlayError e = vr::VROverlay()->SetOverlayFromFile(thumb, thumbFile[casting].c_str());
+                if (e != vr::VROverlayError_None)
+                    LOG("SetOverlayFromFile %s: %s\n", thumbFile[casting].c_str(), vr::VROverlay()->GetOverlayErrorNameFromEnum(e));
                 thumbCasting = casting;
                 thumbDrawn = true;
             }
